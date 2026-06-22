@@ -1,40 +1,52 @@
-""" CouncilAgent -- a capability-routed, multi-model agent for MLRC-Bench.
+""" CouncilAgent -- a CAMEL society for MLRC-Bench, ALL agents on Vertex AI.
 
-Plugs into the existing MLAgentBench harness as a new --agent-type. It implements
-the 4-step "council of agents" design on top of the real environment/action API:
+Every role connects through Google Cloud Vertex AI's OpenAI-compatible endpoint,
+authenticated with GCP Application Default Credentials (ADC) -- not an API key.
+One gateway serves the whole heterogeneous roster: Gemini (google/gemini-*) for
+reasoning, and open models from Model Garden as managed APIs (DeepSeek, Llama)
+for coding/debugging. Your capability matrix routes each role to the best fit.
+(This replaces the earlier AI-Studio-Gemini + local-SGLang backends; SGLang is
+no longer needed because Model Garden serves the open models.)
 
-  Step 1  capability matrix (models x skills)           -> CAPABILITY
-  Step 2  atomic task DAG    (the research-loop template) -> build_task_graph()
-  Step 3  argmax routing     (s = M @ r, then argmax)      -> route()
-  Step 4  execute + dev-feedback refinement loop           -> run()
+  CAMEL society (camel.societies.RolePlaying)  -> the collaborative reasoning
+  ModelFactory OPENAI_COMPATIBLE -> Vertex      -> one backend type, all models
+  capability matrix + argmax                     -> which Vertex model per role
+  MLRC harness (env.execute(Action(...)))        -> install + run + score + refine
 
-WHY THIS SHAPE
---------------
-MLRC-Bench evaluates *agents*: the runner calls `agent.run(env)`, and the agent
-drives the loop with env.execute(Action(...)) until it submits a Final Answer.
-The stock ResearchAgent uses ONE llm for every step. CouncilAgent instead routes
-each step to the open-weights model that scores highest for that step's skill
-profile -- e.g. the math model derives the method, the coder model writes it, the
-debug model fixes it -- and then uses the dev score as feedback to refine.
+HOW VERTEX IS WIRED
+  base_url = https://{LOCATION}-aiplatform.googleapis.com/v1/projects/{PROJECT}
+             /locations/{LOCATION}/endpoints/openapi
+  api_key  = a GCP ADC access token (Bearer), fetched fresh at run() start
+  model    = a Vertex publisher id, e.g. "google/gemini-2.5-pro",
+             "deepseek-ai/deepseek-v3.1-maas", "meta/llama3-405b-instruct-maas"
 
-HOW TO REGISTER
----------------
-1) In MLAgentBench/runner.py, next to the other agent imports, add:
-       from MLAgentBench.agents.agent_council import CouncilAgent
-   (the runner selects the class with getattr(sys.modules[__name__], args.agent_type))
-2) Run with --agent-type CouncilAgent, e.g. in launch.sh uncomment/replace:
-       nohup python -u -m MLAgentBench.runner ... --agent-type CouncilAgent ...
-   then:  bash launch.sh llm-merging llama3-3-70b-instruct 0 llama3-1-405b-instruct
+SETUP (on your cluster / Colab)
+    pip install camel-ai google-auth numpy
+    gcloud services enable aiplatform.googleapis.com
+    gcloud auth application-default login          # or a service-account JSON via
+                                                   # GOOGLE_APPLICATION_CREDENTIALS
+    # IAM: the principal needs roles/aiplatform.user on the project
+    export GOOGLE_CLOUD_PROJECT=your-project-id
+    export GOOGLE_CLOUD_LOCATION=us-central1       # a region that hosts your models
 
-VERIFY ON YOUR CLUSTER (interfaces I read from the repo but did not run):
-  * model ids in CAPABILITY must be dispatchable by MLAgentBench/LLM.complete_text
-    (open-weights paths: 'llama3-*', 'DeepSeek-*', 'huggingface/*').
-  * the dev-eval JSON path (self._evals_path) -- launch.sh uses
-    <work_dir>/<task>/output/idea_evals.json; adjust if your layout differs.
-  * the Edit Script (AI) action arg schema (script_name, edit_instruction, save_name).
+TOKEN LIFETIME: ADC access tokens expire ~1h. We fetch one per run(), which
+covers a normal council run. For runs that may exceed an hour, use the LiteLLM
+route instead (model ids "vertex_ai/..."; CAMEL has ModelPlatformType.LITELLM),
+which refreshes credentials automatically.
+
+REGISTER
+  1) MLAgentBench/runner.py: from MLAgentBench.agents.agent_council import CouncilAgent
+  2) run with --agent-type CouncilAgent. The MODEL / IDEA launch args feed the
+     HARNESS's own edit + feedback LLMs (harness-dispatchable, e.g. Bedrock);
+     the council picks its Vertex models internally via the matrix.
+     bash launch.sh llm-merging llama3-3-70b-instruct 0 llama3-1-405b-instruct
+
+VERIFY: model ids in CAPABILITY must be available to your project/region
+(Model Garden -> Enable for MaaS). The dev-eval JSON path follows launch.sh.
 """
 
 import os
+import re
 import json
 
 import numpy as np
@@ -42,138 +54,168 @@ import numpy as np
 import MLAgentBench.high_level_actions as high_level_actions
 from MLAgentBench.agents.agent import Agent
 from MLAgentBench.schema import Action
-from MLAgentBench.LLM import complete_text
+
+from camel.societies import RolePlaying
+from camel.agents import ChatAgent
+from camel.models import ModelFactory
+from camel.types import ModelPlatformType
 
 
 # --------------------------------------------------------------------------- #
-# Step 1 -- capability matrix over MLRC-Bench's OPEN-WEIGHTS model ids         #
+# Vertex AI connection (one gateway for every agent)                          #
 # --------------------------------------------------------------------------- #
-# Skills are chosen to (a) discriminate between your models and (b) map onto the
-# research-loop tasks below. Swap in skills/numbers that fit your actual models.
-# IMPORTANT: numbers are placeholders -- replace with measured per-skill scores
-# (e.g. HumanEval/MBPP -> coding, GSM8K/MATH -> math, a held-out ML eval, etc.).
+VERTEX_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("VERTEX_PROJECT")
+VERTEX_LOCATION = (os.getenv("GOOGLE_CLOUD_LOCATION")
+                   or os.getenv("VERTEX_LOCATION") or "us-central1")
+
+
+def vertex_url():
+    return (f"https://{VERTEX_LOCATION}-aiplatform.googleapis.com/v1/"
+            f"projects/{VERTEX_PROJECT}/locations/{VERTEX_LOCATION}/endpoints/openapi")
+
+
+def vertex_token():
+    """A fresh ADC access token used as the Bearer key. Expires ~1h, so we fetch
+    one per run(). Requires `gcloud auth application-default login` or a service
+    account via GOOGLE_APPLICATION_CREDENTIALS."""
+    from google.auth import default
+    import google.auth.transport.requests
+    creds, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    creds.refresh(google.auth.transport.requests.Request())
+    return creds.token
+
+
+# --------------------------------------------------------------------------- #
+# Step 1 -- capability matrix over the Vertex roster                          #
+# --------------------------------------------------------------------------- #
+# All ids are Vertex publisher/model strings reachable through the OpenAI
+# endpoint. Numbers are placeholders with DISTINCT PEAKS so the roles spread
+# across models. Replace with measured per-skill scores.
 SKILLS = ["coding", "math", "ml_science", "data", "debugging"]
-
 CAPABILITY = {
-    #                          coding  math  ml_sci  data  debug
-    "llama3-3-70b-instruct":  [0.78,  0.74,  0.80,  0.76,  0.75],
-    "llama3-1-405b-instruct": [0.85,  0.82,  0.88,  0.84,  0.80],
-    "DeepSeek-R1":            [0.88,  0.92,  0.85,  0.80,  0.86],
-    # Optional, if you serve it via the huggingface/ or a vLLM endpoint in LLM.py:
-    # "huggingface/Qwen/Qwen2.5-Coder-32B-Instruct": [0.93, 0.70, 0.66, 0.78, 0.90],
+    #                                        coding  math  ml_sci  data  debug
+    "google/gemini-2.5-pro":                [0.85,  0.92,  0.95,  0.88,  0.84],  # reasoner
+    "deepseek-ai/deepseek-v3.1-maas":       [0.93,  0.90,  0.80,  0.78,  0.88],  # coder/math
+    "meta/llama3-405b-instruct-maas":       [0.82,  0.80,  0.84,  0.82,  0.92],  # debug/generalist
+    "google/gemini-2.5-flash":              [0.88,  0.78,  0.82,  0.84,  0.86],  # fast fallback
 }
+
+# Skill profiles for the two society roles + the refine step.
+LEAD_REQ = np.array([0.0, 0.6, 0.9, 0.3, 0.0])       # ml_science + math   -> designer
+ENGINEER_REQ = np.array([0.95, 0.0, 0.0, 0.0, 0.3])  # coding + debugging  -> builder
+REFINE_REQ = np.array([0.3, 0.0, 0.0, 0.0, 0.95])    # debugging-dominant  -> fixer
 
 
 def build_matrix():
-    """Return (models, M) where M is (n_models x n_skills), column-normalized."""
     models = list(CAPABILITY)
     M = np.array([CAPABILITY[m] for m in models], dtype=float)
     col_max = M.max(axis=0, keepdims=True)
     col_max[col_max == 0] = 1.0
-    return models, M / col_max          # normalize so no single skill dominates
+    return models, M / col_max          # column-normalize so no skill dominates
 
 
-# --------------------------------------------------------------------------- #
-# Step 2 -- the atomic task DAG (research-loop template)                       #
-# --------------------------------------------------------------------------- #
-def _vec(**kw):
-    v = np.zeros(len(SKILLS))
-    for k, val in kw.items():
-        v[SKILLS.index(k)] = val
-    return v
-
-
-# kind: how the step is executed -- "reason" (LLM only), "edit" (writes the
-# method via Edit Script (AI)), or "exec" (runs main.py through the env).
-TASKS = [
-    dict(id="understand", kind="reason", deps=(),
-         req=_vec(ml_science=0.7, data=0.5),
-         desc="Read the research problem and data; summarize the goal, the I/O "
-              "format, the evaluation metric, and the BaseMethod interface."),
-    dict(id="propose", kind="reason", deps=("understand",),
-         req=_vec(ml_science=0.9, math=0.6),
-         desc="Propose one concrete, implementable method that should beat the "
-              "baseline. State the algorithm and the exact change to MyMethod."),
-    dict(id="implement", kind="edit", deps=("propose",),
-         req=_vec(coding=0.95, math=0.4),
-         desc="Implement the proposed method in methods/MyMethod.py, conforming "
-              "to the BaseMethod interface. Keep it runnable end to end."),
-    dict(id="evaluate", kind="exec", deps=("implement",),
-         req=_vec(coding=0.5, data=0.4),
-         desc="Run dev evaluation: python main.py -m my_method -p dev."),
-]
-
-# steps used by the refinement loop (Step 4 feedback)
-REFINE_REQ = _vec(coding=0.8, debugging=0.95)
-
-
-def levels(tasks):
-    """Longest-path layering -> list of levels; tasks in a level have no
-    inter-dependencies. (Execution stays sequential -- see note in run().)"""
-    by_id = {t["id"]: t for t in tasks}
-    depth = {}
-
-    def d(tid, stack):
-        if tid in depth:
-            return depth[tid]
-        if tid in stack:
-            raise ValueError(f"cycle at {tid}")
-        deps = by_id[tid]["deps"]
-        depth[tid] = 0 if not deps else 1 + max(d(p, stack | {tid}) for p in deps)
-        return depth[tid]
-
-    for t in tasks:
-        d(t["id"], frozenset())
-    out = [[] for _ in range(max(depth.values()) + 1)]
-    for tid, lv in depth.items():
-        out[lv].append(by_id[tid])
-    return out
-
-
-# --------------------------------------------------------------------------- #
-# Step 3 -- argmax routing                                                     #
-# --------------------------------------------------------------------------- #
 def route(models, M, req):
-    """s = M @ req ; return (best_model, score, full_breakdown)."""
-    s = M @ req
-    i = int(np.argmax(s))
-    return models[i], float(s[i]), {m: float(v) for m, v in zip(models, s)}
+    """s = M @ req ; return the best-matching model id."""
+    return models[int(np.argmax(M @ req))]
 
 
 # --------------------------------------------------------------------------- #
-# Step 4 -- the council agent                                                  #
+# Backends: every model is the same OpenAI-compatible backend -> Vertex        #
+# --------------------------------------------------------------------------- #
+def make_backend(model_id, token, temperature=0.3, max_tokens=4096):
+    """A CAMEL backend that talks to Vertex AI's OpenAI-compatible endpoint."""
+    return ModelFactory.create(
+        model_platform=ModelPlatformType.OPENAI_COMPATIBLE_MODEL,
+        model_type=model_id,                 # Vertex publisher id
+        api_key=token,                       # GCP ADC access token (Bearer)
+        url=vertex_url(),                    # the Vertex openapi endpoint
+        model_config_dict={"temperature": temperature, "max_tokens": max_tokens},
+    )
+
+
+def _extract_code(text):
+    """Pull the last ```python ...``` block; fall back to the whole text."""
+    blocks = re.findall(r"```(?:python)?\s*(.*?)```", text, re.DOTALL)
+    return blocks[-1].strip() if blocks else text.strip()
+
+
+# --------------------------------------------------------------------------- #
+# The CAMEL society: two Vertex-backed agents design + write the method        #
+# --------------------------------------------------------------------------- #
+def council_design_session(problem, lead_model, engineer_model, max_turns=6):
+    """RolePlaying society; returns the transcript. Lead steers, Engineer writes
+    the full methods/MyMethod.py. Each role is a different Vertex model."""
+    task_prompt = (
+        "Collaborate to design ONE concrete, implementable method that beats the "
+        "baseline for the ML research problem below, and produce the COMPLETE "
+        "contents of methods/MyMethod.py for it (conforming to the BaseMethod "
+        "interface). The Engineer must give the full file in a single ```python "
+        "block.\n\nRESEARCH PROBLEM:\n" + problem
+    )
+    session = RolePlaying(
+        assistant_role_name="ML Research Engineer",
+        assistant_agent_kwargs=dict(model=engineer_model),
+        user_role_name="ML Research Lead",
+        user_agent_kwargs=dict(model=lead_model),
+        task_prompt=task_prompt,
+        with_task_specify=True,
+        task_specify_agent_kwargs=dict(model=lead_model),
+    )
+    transcript = []
+    input_msg = session.init_chat()
+    for _ in range(max_turns):
+        assistant_resp, user_resp = session.step(input_msg)
+        if assistant_resp.terminated or user_resp.terminated:
+            break
+        transcript.append(assistant_resp.msg.content)
+        if "CAMEL_TASK_DONE" in user_resp.msg.content:
+            break
+        input_msg = assistant_resp.msg
+    return "\n\n".join(transcript)
+
+
+def refine_once(engineer_model, problem, current_code, dev_score):
+    """A single Vertex-backed engineer improves the file given its dev score."""
+    agent = ChatAgent(
+        system_message="You are a meticulous ML research engineer.",
+        model=engineer_model,
+    )
+    prompt = (
+        f"This method scored {dev_score:.4f} on the dev set for the problem:\n"
+        f"{problem}\n\nCurrent methods/MyMethod.py:\n```python\n{current_code}\n```\n\n"
+        "Make ONE targeted improvement (fix a bug or strengthen the method) while "
+        "keeping it runnable. Return the COMPLETE updated file as one ```python block."
+    )
+    return _extract_code(agent.step(prompt).msgs[0].content)
+
+
+# --------------------------------------------------------------------------- #
+# Step 4 -- the council agent (CAMEL brain over Vertex, MLRC harness hands)     #
 # --------------------------------------------------------------------------- #
 class CouncilAgent(Agent):
-    """Capability-routed multi-model agent. Overrides only run()."""
+    """Capability-routed CAMEL society, every agent on Vertex AI. Overrides run()."""
 
     def __init__(self, args, env):
         super().__init__(args, env)
         self.models, self.M = build_matrix()
         self._log = os.path.join(self.log_dir, "council.log")
-        # budget: translate the harness step budget into refinement iterations
         self.max_refine = max(1, getattr(args, "agent_max_steps", 10) // 5)
         self._evals_path = os.path.join(
             getattr(args, "work_dir", "."), args.task, "output", "idea_evals.json"
         )
 
-    # -- helpers -----------------------------------------------------------
     def _say(self, msg):
         print(f"[council] {msg}")
         with open(self._log, "a") as f:
             f.write(msg + "\n")
 
-    def _think(self, model, prompt):
-        """A pure-reasoning step: call the routed model, return its text."""
-        return complete_text(prompt, log_file=self._log, model=model,
-                             temperature=0.5)
-
-    def _edit_method(self, env, model, instruction):
-        """Implement/refine methods/MyMethod.py with the routed model.
-
-        Edit Script (AI) uses a single GLOBAL edit model, so we point it at the
-        routed specialist for the duration of this edit. The action also enforces
-        read-only files, so it can only touch methods/."""
-        high_level_actions.EDIT_SCRIPT_MODEL = model
+    def _install_code(self, env, code):
+        """Write the council-designed code into methods/MyMethod.py via the harness.
+        Edit Script (AI) keeps read-only enforcement + logging; the harness edit
+        model just transcribes the code verbatim."""
+        instruction = ("Replace the ENTIRE contents of this file with the following "
+                       "implementation, verbatim, with no extra commentary:\n\n"
+                       f"```python\n{code}\n```")
         return env.execute(Action("Edit Script (AI)", {
             "script_name": "methods/MyMethod.py",
             "edit_instruction": instruction,
@@ -186,7 +228,6 @@ class CouncilAgent(Agent):
         }))
 
     def _dev_score(self):
-        """Best dev performance recorded by the benchmark, or None."""
         try:
             with open(self._evals_path) as f:
                 impls = json.load(f).get("implementations", [])
@@ -199,63 +240,48 @@ class CouncilAgent(Agent):
     # -- main loop ---------------------------------------------------------
     def run(self, env):
         problem = env.research_problem
-        ctx = {}   # task_id -> the text/observation it produced
+        if not VERTEX_PROJECT:
+            raise RuntimeError("Set GOOGLE_CLOUD_PROJECT (+ GOOGLE_CLOUD_LOCATION) and "
+                               "run `gcloud auth application-default login` for Vertex.")
+        token = vertex_token()       # one fresh ADC token for this run
 
-        # Route every task up front so the assignment is auditable in the log.
-        plan = {t["id"]: route(self.models, self.M, t["req"]) for t in TASKS}
-        self._say(f"skills={SKILLS}  models={self.models}")
-        for tid, (m, sc, _bd) in plan.items():
-            self._say(f"  route {tid:<11} -> {m:<22} (match {sc:.3f})")
+        # Route the two society roles + the refiner across the Vertex roster.
+        lead = route(self.models, self.M, LEAD_REQ)
+        engineer = route(self.models, self.M, ENGINEER_REQ)
+        refiner = route(self.models, self.M, REFINE_REQ)
+        self._say(f"vertex={VERTEX_PROJECT}/{VERTEX_LOCATION}  roster={self.models}")
+        self._say(f"  Research Lead -> {lead}")
+        self._say(f"  Engineer      -> {engineer}")
+        self._say(f"  Refiner       -> {refiner}")
 
-        # NOTE on parallelism: tasks in the same level COULD run together, but
-        # env.execute mutates the shared workspace and is not thread-safe. Only
-        # pure-reasoning ("reason") tasks are safe to thread (they just call
-        # complete_text). We keep execution sequential by topological level here;
-        # thread the "reason"-only levels if you want the speedup.
-        for level in levels(TASKS):
-            for t in level:
-                model = plan[t["id"]][0]
-                upstream = "\n\n".join(f"### {k}\n{v}" for k, v in ctx.items())
+        lead_m = make_backend(lead, token, temperature=0.4)
+        eng_m = make_backend(engineer, token, temperature=0.2)
+        ref_m = make_backend(refiner, token, temperature=0.2)
 
-                if t["kind"] == "reason":
-                    prompt = (f"You are one member of a research council.\n"
-                              f"Research Problem:\n{problem}\n\n"
-                              f"Work so far:\n{upstream or '(none)'}\n\n"
-                              f"Your task: {t['desc']}")
-                    ctx[t["id"]] = self._think(model, prompt)
+        # 1) CAMEL society designs the method and writes the code.
+        self._say("running CAMEL RolePlaying design session on Vertex ...")
+        transcript = council_design_session(problem, lead_m, eng_m)
+        code = _extract_code(transcript)
+        self._install_code(env, code)
 
-                elif t["kind"] == "edit":
-                    instruction = (f"{t['desc']}\n\nDesign to implement:\n"
-                                   f"{ctx.get('propose', '')}")
-                    ctx[t["id"]] = self._edit_method(env, model, instruction)
-
-                elif t["kind"] == "exec":
-                    ctx[t["id"]] = self._run_dev(env)
-
-                self._say(f"done {t['id']} via {model}")
-
-        # ---- Step 4 feedback loop: refine until dev stops improving / budget --
+        # 2) Evaluate on dev.
+        self._run_dev(env)
         best = self._dev_score() or 0.0
         self._say(f"initial dev score = {best:.4f}")
+
+        # 3) Refine with the routed engineer until dev stops improving / budget.
         for it in range(self.max_refine):
-            model, sc, _ = route(self.models, self.M, REFINE_REQ)   # debug specialist
-            instruction = (
-                "The current methods/MyMethod.py produced a dev score of "
-                f"{best:.4f}. Diagnose why it underperforms or errors, then make a "
-                "single targeted improvement (fix a bug, or adjust the method). "
-                "Keep it runnable. Do not touch read-only files.\n\n"
-                f"Original design:\n{ctx.get('propose', '')}"
-            )
-            self._edit_method(env, model, instruction)
+            new_code = refine_once(ref_m, problem, code, best)
+            self._install_code(env, new_code)
             self._run_dev(env)
             new = self._dev_score() or best
-            self._say(f"refine {it} via {model}: dev {best:.4f} -> {new:.4f}")
+            self._say(f"refine {it} via {refiner}: dev {best:.4f} -> {new:.4f}")
             if new <= best + 1e-6:        # no improvement -> stop spending budget
                 break
-            best = new
+            best, code = new, new_code
 
         env.execute(Action("Final Answer", {
-            "final_solution": "council-routed method (see methods/MyMethod.py)",
+            "final_solution": "CAMEL council on Vertex AI; method in methods/MyMethod.py",
             "best_score": best,
         }))
         return f"CouncilAgent finished; best dev score = {best:.4f}"
