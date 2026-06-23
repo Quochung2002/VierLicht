@@ -61,6 +61,10 @@ from camel.models import ModelFactory
 from camel.types import ModelPlatformType
 
 
+# Env vars, nothing secret so (Cameron) is hardcoding.
+os.environ.setdefault("GOOGLE_CLOUD_PROJECT", "mlss-hackathon-500202")
+os.environ.setdefault("GOOGLE_CLOUD_LOCATION", "us-central1")
+
 # --------------------------------------------------------------------------- #
 # Vertex AI connection (one gateway for every agent)                          #
 # --------------------------------------------------------------------------- #
