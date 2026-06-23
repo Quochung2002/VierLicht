@@ -1,0 +1,17 @@
+{
+  "instances": [
+    {
+      "@requestFormat": "chatCompletions",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Reply with exactly: VERTEX OK"
+        }
+      ]
+    }
+  ],
+  "parameters": {
+    "max_tokens": 32,
+    "temperature": 0.0
+  }
+}

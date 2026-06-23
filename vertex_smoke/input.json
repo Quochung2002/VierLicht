@@ -1,0 +1,11 @@
+{
+  "instances": [
+    {
+      "prompt": "Reply with exactly: VERTEX OK"
+    }
+  ],
+  "parameters": {
+    "max_tokens": 32,
+    "temperature": 0.0
+  }
+}
