@@ -15,6 +15,11 @@ try:
 except:
     pass
     # print("Failed to import AutoGPTAgent; Make sure you have installed the autogpt dependencies if you want to use it.")
+try:
+    from agent_council_2 import CouncilAgent
+except Exception:
+    pass
+    # CouncilAgent needs camel-ai + google-auth; only required when --agent-type CouncilAgent.
 
 
 def run(agent_cls, args):
