@@ -47,7 +47,9 @@ VERIFY: model ids in CAPABILITY must be available to your project/region
 
 import os
 import re
+import sys
 import json
+import math
 
 import numpy as np
 
@@ -60,10 +62,11 @@ from camel.agents import ChatAgent
 from camel.models import ModelFactory
 from camel.types import ModelPlatformType
 
+# The maximin Generalized-Assignment solver lives alongside this file; make it
+# importable whether this module is run directly or imported as a package member.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from task_assignment import optimize_assignment
 
-# Env vars, nothing secret so (Cameron) is hardcoding.
-os.environ.setdefault("GOOGLE_CLOUD_PROJECT", "mlss-hackathon-500202")
-os.environ.setdefault("GOOGLE_CLOUD_LOCATION", "us-central1")
 
 # --------------------------------------------------------------------------- #
 # Vertex AI connection (one gateway for every agent)                          #
@@ -97,11 +100,11 @@ def vertex_token():
 # across models. Replace with measured per-skill scores.
 SKILLS = ["coding", "math", "ml_science", "data", "debugging"]
 CAPABILITY = {
-    #                                        coding  math  ml_sci  data  debug
-    "google/gemini-2.5-pro":                [0.85,  0.92,  0.95,  0.88,  0.84],  # reasoner
-    "deepseek-ai/deepseek-v3.1-maas":       [0.93,  0.90,  0.80,  0.78,  0.88],  # coder/math
-    "meta/llama3-405b-instruct-maas":       [0.82,  0.80,  0.84,  0.82,  0.92],  # debug/generalist
-    "google/gemini-2.5-flash":              [0.88,  0.78,  0.82,  0.84,  0.86],  # fast fallback
+    #                                                    coding  math  ml_sci  data  debug
+    "google/gemini-3.1-pro":                            [0.85,  0.92,  0.95,  0.88,  0.84],  # reasoner
+    "deepseek-ai/deepseek-v3.2-maas":                   [0.93,  0.90,  0.80,  0.78,  0.88],  # coder/math
+    "meta/llama-4-maverick-17b-128e-instruct-maas":     [0.82,  0.80,  0.84,  0.82,  0.92],  # debug/generalist
+    "google/gemini-3-flash":                            [0.88,  0.78,  0.82,  0.84,  0.86],  # fast fallback
 }
 
 # Skill profiles for the two society roles + the refine step.
@@ -119,8 +122,88 @@ def build_matrix():
 
 
 def route(models, M, req):
-    """s = M @ req ; return the best-matching model id."""
+    """s = M @ req ; return the best-matching model id (single-role argmax)."""
     return models[int(np.argmax(M @ req))]
+
+
+# --------------------------------------------------------------------------- #
+# Step 2 -- decompose the problem into jobs, then assign jobs -> models        #
+# A planner model breaks the research problem into subtasks (each a skill-     #
+# requirement vector); optimize_assignment then routes ALL of them at once as  #
+# a maximin Generalized Assignment, so the worst-served subtask is protected   #
+# and no model is overloaded past its cap. Roles fall out of that assignment.  #
+# --------------------------------------------------------------------------- #
+# Used only if the planner's JSON can't be parsed -- keeps a run from crashing.
+DEFAULT_JOBS = [
+    {"name": "method_design", "req": [0.0, 0.6, 0.9, 0.2, 0.0], "weight": 1.5},
+    {"name": "data_pipeline", "req": [0.3, 0.0, 0.2, 0.9, 0.1], "weight": 1.0},
+    {"name": "model_impl",    "req": [0.9, 0.1, 0.3, 0.1, 0.3], "weight": 1.2},
+    {"name": "training_loop", "req": [0.8, 0.2, 0.2, 0.2, 0.6], "weight": 1.0},
+    {"name": "eval_metrics",  "req": [0.3, 0.4, 0.6, 0.7, 0.1], "weight": 1.0},
+    {"name": "debug_and_fix", "req": [0.5, 0.0, 0.0, 0.1, 0.95], "weight": 1.3},
+]
+
+
+def _parse_jobs_json(text):
+    """Pull the first JSON array out of the planner's reply and coerce each item
+    into {name, req (len SKILLS), weight}. Returns None on any malformed input."""
+    match = re.search(r"\[.*\]", text, re.DOTALL)
+    if not match:
+        return None
+    try:
+        raw = json.loads(match.group(0))
+    except (json.JSONDecodeError, TypeError):
+        return None
+    jobs = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        skills = item.get("skills", {})
+        req = [min(1.0, max(0.0, float(skills.get(s, 0.0)))) for s in SKILLS]
+        if sum(req) == 0:                       # a job needing no skill is useless
+            continue
+        weight = min(2.0, max(0.5, float(item.get("weight", 1.0))))
+        jobs.append({"name": str(item.get("name", "job"))[:40],
+                     "req": req, "weight": weight})
+    return jobs or None
+
+
+def decompose_problem(planner_model):
+    """Returns a callable that asks `planner_model` to break the problem into a
+    structured list of subtasks. Falls back to DEFAULT_JOBS if parsing fails."""
+    def _decompose(problem):
+        agent = ChatAgent(
+            system_message="You are an ML research lead who plans a project as a "
+                           "small set of structured, skill-tagged subtasks.",
+            model=planner_model,
+        )
+        prompt = (
+            "Break the research problem below into 4-7 concrete subtasks needed to "
+            "design AND implement a method that beats the baseline. For EACH "
+            f"subtask, rate how strongly it needs each skill in {SKILLS} on a 0-1 "
+            "scale, and give an importance weight in [0.5, 2.0]. Return ONLY a JSON "
+            'list; each item: {"name": str, "skills": {"coding": float, "math": '
+            'float, "ml_science": float, "data": float, "debugging": float}, '
+            '"weight": float}.\n\nRESEARCH PROBLEM:\n' + problem
+        )
+        try:
+            jobs = _parse_jobs_json(agent.step(prompt).msgs[0].content)
+        except Exception:                       # noqa: BLE001 -- never crash a run
+            jobs = None
+        return jobs or DEFAULT_JOBS
+    return _decompose
+
+
+def _role_models(res, job_names, R):
+    """Derive the society's three execution roles from the optimized assignment:
+    each archetype (designer / builder / fixer) inherits the model assigned to
+    the subtask whose skill profile best matches it."""
+    out = {}
+    for role, req in (("lead", LEAD_REQ), ("engineer", ENGINEER_REQ),
+                      ("refiner", REFINE_REQ)):
+        j = int(np.argmax(R @ req))
+        out[role] = res["assignment"][job_names[j]]
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -204,6 +287,10 @@ class CouncilAgent(Agent):
         self.models, self.M = build_matrix()
         self._log = os.path.join(self.log_dir, "council.log")
         self.max_refine = max(1, getattr(args, "agent_max_steps", 10) // 5)
+        self.tau = float(getattr(args, "assign_tau", 0.0))   # competency floor
+        # Per-agent job cap. 0 => auto (even split, favors spreading work across
+        # the roster). Raise it to let the optimizer concentrate on top models.
+        self.load_cap = int(getattr(args, "assign_load_cap", 0))
         self._evals_path = os.path.join(
             getattr(args, "work_dir", "."), args.task, "output", "idea_evals.json"
         )
@@ -249,11 +336,34 @@ class CouncilAgent(Agent):
                                "run `gcloud auth application-default login` for Vertex.")
         token = vertex_token()       # one fresh ADC token for this run
 
-        # Route the two society roles + the refiner across the Vertex roster.
-        lead = route(self.models, self.M, LEAD_REQ)
-        engineer = route(self.models, self.M, ENGINEER_REQ)
-        refiner = route(self.models, self.M, REFINE_REQ)
         self._say(f"vertex={VERTEX_PROJECT}/{VERTEX_LOCATION}  roster={self.models}")
+
+        # 0) A planner model decomposes the problem into skill-tagged subtasks.
+        planner = route(self.models, self.M, LEAD_REQ)   # strongest reasoner plans
+        self._say(f"planner -> {planner}; decomposing problem into subtasks ...")
+        plan_backend = make_backend(planner, token, temperature=0.5)
+        jobs = decompose_problem(plan_backend)(problem)
+        job_names = [j["name"] for j in jobs]
+        R = np.array([j["req"] for j in jobs], dtype=float)
+        w = np.array([j["weight"] for j in jobs], dtype=float)
+
+        # 1) Globally assign every subtask to a model: maximin GAP over the
+        #    capability matrix, capacity-capped so the load spreads. The worst-
+        #    served subtask's fit (the bottleneck) is maximized.
+        cap = self.load_cap or max(1, math.ceil(len(jobs) / len(self.models)))
+        loads = [cap] * len(self.models)                 # m*cap >= #jobs => feasible
+        res = optimize_assignment(self.M, self.models, R, job_names, loads,
+                                  w=w, tau=self.tau)
+        self._say(f"task assignment (maximin GAP): bottleneck={res['bottleneck']:.3f} "
+                  f"total_fit={res['total_fit']:.3f}  load={res['load']}")
+        for jn in job_names:
+            self._say(f"    {jn:<18} -> {res['assignment'][jn]}  "
+                      f"(fit {res['fit'][jn]:.3f})")
+
+        # 2) The society's three execution roles inherit the models that the
+        #    optimizer assigned to the most design-/build-/fix-like subtasks.
+        roles = _role_models(res, job_names, R)
+        lead, engineer, refiner = roles["lead"], roles["engineer"], roles["refiner"]
         self._say(f"  Research Lead -> {lead}")
         self._say(f"  Engineer      -> {engineer}")
         self._say(f"  Refiner       -> {refiner}")
