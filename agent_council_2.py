@@ -98,19 +98,59 @@ def vertex_token():
 # All ids are Vertex publisher/model strings reachable through the OpenAI
 # endpoint. Numbers are placeholders with DISTINCT PEAKS so the roles spread
 # across models. Replace with measured per-skill scores.
-SKILLS = ["coding", "math", "ml_science", "data", "debugging"]
+SKILLS = [
+    "reasoning",
+    "knowledge",
+    "perception",
+    "adaptation",
+    "safety",
+]
+
 CAPABILITY = {
-    #                                                    coding  math  ml_sci  data  debug
-    "google/gemini-3.1-pro":                            [0.85,  0.92,  0.95,  0.88,  0.84],  # reasoner
-    "deepseek-ai/deepseek-v3.2-maas":                   [0.93,  0.90,  0.80,  0.78,  0.88],  # coder/math
-    "meta/llama-4-maverick-17b-128e-instruct-maas":     [0.82,  0.80,  0.84,  0.82,  0.92],  # debug/generalist
-    "google/gemini-3-flash":                            [0.88,  0.78,  0.82,  0.84,  0.86],  # fast fallback
+    # reasoning, knowledge, perception, adaptation, safety
+
+    "llama-3.2-11b-vision-instruct":
+        [0.62, 0.78, 1.00, 0.73, 0.80],
+
+    "gemma-3-27b":
+        [0.90, 0.92, 0.93, 0.91, 0.88],
+
+    "qwen3-27b":
+        [1.00, 0.95, 0.85, 0.97, 0.84],
+
+    "ministral-3-14b":
+        [0.87, 0.84, 0.78, 0.86, 0.82],
 }
 
 # Skill profiles for the two society roles + the refine step.
-LEAD_REQ = np.array([0.0, 0.6, 0.9, 0.3, 0.0])       # ml_science + math   -> designer
-ENGINEER_REQ = np.array([0.95, 0.0, 0.0, 0.0, 0.3])  # coding + debugging  -> builder
-REFINE_REQ = np.array([0.3, 0.0, 0.0, 0.0, 0.95])    # debugging-dominant  -> fixer
+LEAD_REQ = np.array([
+    0.95,
+    0.85,
+    0.20,
+    0.80,
+    0.30,
+])
+
+ENGINEER_REQ = np.array([
+    0.85,
+    0.50,
+    0.70,
+    0.85,
+    0.20,
+])
+
+REFINE_REQ = np.array([
+    0.80,
+    0.70,
+    0.20,
+    0.50,
+    1.00,
+])
+
+# Qwen3 gets selected as Lead frequently (highest reasoning/adaptation).
+# Gemma 3 often becomes Engineer (balanced capabilities).
+# Llama 3.2 Vision gets pulled in when perception matters.
+# Refiner alternates between Gemma and Ministral depending on safety/knowledge weighting.
 
 
 def build_matrix():
