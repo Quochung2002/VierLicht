@@ -42,6 +42,7 @@ if ! curl -sf "http://localhost:11434" > /dev/null 2>&1; then
     echo "[start_council] Starting Ollama on GPUs ${COUNCIL_GPUS} ..."
     mkdir -p /data/.ollama
     HOME=/data CUDA_VISIBLE_DEVICES="${COUNCIL_GPUS}" OLLAMA_HOST="${OLLAMA_HOST}" \
+        OLLAMA_CONTEXT_LENGTH=8192 \
         ollama serve > /tmp/ollama.log 2>&1 &
     OLLAMA_PID=$!
     echo "[start_council] Ollama PID=${OLLAMA_PID}, waiting for server ..."

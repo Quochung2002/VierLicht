@@ -179,9 +179,13 @@ def council_design_session(problem, lead_model, engineer_model, max_turns=6):
     task_prompt = (
         "Collaborate to design ONE concrete, implementable method that beats the "
         "baseline for the ML research problem below, and produce the COMPLETE "
-        "contents of methods/MyMethod.py for it (conforming to the BaseMethod "
-        "interface). The Engineer must give the full file in a single ```python "
-        "block.\n\nRESEARCH PROBLEM:\n" + problem
+        "contents of methods/MyMethod.py for it.\n\n"
+        "STRICT REQUIREMENTS — the file will fail to import if any of these are wrong:\n"
+        "1. Import MUST be: `from methods.BaseMethod import BaseMethod`\n"
+        "2. Class MUST be named exactly `MyMethod`: `class MyMethod(BaseMethod):`\n"
+        "3. MUST implement: `def run(self, net, retain_loader, forget_loader, val_loader)`\n"
+        "4. Engineer gives the COMPLETE file in a single ```python block.\n\n"
+        "RESEARCH PROBLEM:\n" + problem
     )
 
     lead_messages = [
@@ -256,6 +260,10 @@ def refine_once(refiner_model, problem, current_code, dev_score, error_text=None
         f"Research problem:\n{problem}\n\n"
         f"Current methods/MyMethod.py:\n```python\n{current_code}\n```\n\n"
         f"{context}\n\n"
+        "STRICT REQUIREMENTS — do not change these or the file will fail to import:\n"
+        "1. Import MUST be: `from methods.BaseMethod import BaseMethod`\n"
+        "2. Class MUST be named exactly `MyMethod`: `class MyMethod(BaseMethod):`\n"
+        "3. MUST implement: `def run(self, net, retain_loader, forget_loader, val_loader)`\n\n"
         "Return the COMPLETE updated file as one ```python block."
     )
 
