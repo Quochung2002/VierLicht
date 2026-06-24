@@ -163,10 +163,10 @@ def optimize_assignment(C_norm, models, R, job_names, loads, w=None, tau=0.0):
 if __name__ == "__main__":
     # skills order: coding, math, ml_science, data, debugging
     CAPABILITY = {
-        "google/gemini-3.1-pro":                        [0.85, 0.92, 0.95, 0.88, 0.84],
-        "deepseek-ai/deepseek-v3.2-maas":               [0.93, 0.90, 0.80, 0.78, 0.88],
-        "meta/llama-4-maverick-17b-128e-instruct-maas": [0.82, 0.80, 0.84, 0.82, 0.92],
-        "google/gemini-3-flash":                        [0.88, 0.78, 0.82, 0.84, 0.86],
+        "gemma4:26b":           [0.80, 0.88, 0.90, 0.82, 0.78],
+        "qwen3:32b":            [0.93, 0.88, 0.80, 0.82, 0.85],
+        "ministral-3:14b":      [0.78, 0.72, 0.75, 0.78, 0.88],
+        "llama3.2-vision:11b":  [0.72, 0.70, 0.75, 0.88, 0.75],
     }
     models = list(CAPABILITY)
     M = np.array([CAPABILITY[m] for m in models], float)

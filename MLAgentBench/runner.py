@@ -19,7 +19,7 @@ try:
     from agent_council_2 import CouncilAgent
 except Exception:
     pass
-    # CouncilAgent needs camel-ai + google-auth; only required when --agent-type CouncilAgent.
+    # CouncilAgent requires openai + a running Ollama server (see scripts/start_council.sh).
 
 
 def run(agent_cls, args):
@@ -58,12 +58,15 @@ if __name__ == "__main__":
     parser.add_argument("--resume-step", type=int, default=0, help="the step to resume from")
 
     # general agent configs
-    parser.add_argument("--agent-type", type=str, default="ResearchAgent", help="agent type")
-    parser.add_argument("--llm-name", type=str, default="o1-mini", help="llm name")
-    parser.add_argument("--fast-llm-name", type=str, default="gpt-4o-mini", help="llm name")
-    parser.add_argument("--feedback-llm-name", type=str, default="o1-preview", help="llm name")
+    # Model names containing ":" are Ollama models (e.g. "qwen3:32b") and are routed
+    # to the local Ollama server via complete_text_ollama(). Requires OLLAMA_BASE_URL
+    # (default http://localhost:11434/v1) and a running Ollama instance.
+    parser.add_argument("--agent-type", type=str, default="CouncilAgent", help="agent type")
+    parser.add_argument("--llm-name", type=str, default="qwen3:32b", help="llm name")
+    parser.add_argument("--fast-llm-name", type=str, default="ministral-3:14b", help="llm name")
+    parser.add_argument("--feedback-llm-name", type=str, default="gemma4:26b", help="llm name")
     parser.add_argument("--feedback-llm-max-tokens", type=int, default=4000, help="llm max tokens")
-    parser.add_argument("--edit-script-llm-name", type=str, default="o1-mini", help="llm name")
+    parser.add_argument("--edit-script-llm-name", type=str, default="qwen3:32b", help="llm name")
     parser.add_argument("--edit-script-llm-max-tokens", type=int, default=4000, help="llm max tokens")
     parser.add_argument("--agent-max-steps", type=int, default=50, help="the real number of max iterations for agent")
 
@@ -89,5 +92,7 @@ if __name__ == "__main__":
     os.environ["LOG_DIR"] = args.log_dir
     os.environ["FEEDBACK_MODEL"] = args.feedback_llm_name
     os.environ["FEEDBACK_MAX_TOKENS"] = str(args.feedback_llm_max_tokens)
+    os.environ["EDIT_SCRIPT_MODEL"] = args.edit_script_llm_name
+    os.environ["EDIT_SCRIPT_MAX_TOKENS"] = str(args.edit_script_llm_max_tokens)
     run(getattr(sys.modules[__name__], args.agent_type), args)
     

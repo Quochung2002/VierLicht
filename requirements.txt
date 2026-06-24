@@ -27,7 +27,7 @@ rouge-score
 peft
 accelerate
 evaluate
-vertexai
+# vertexai  # removed — using local Ollama instead of GCP
 
 
 #others
@@ -35,3 +35,5 @@ cchardet
 pytest
 dacite
 boto3
+nbformat
+papermill

@@ -91,8 +91,8 @@ def understand_file(file_name, things_to_look_for, work_dir=".", max_blocks=10, 
         completion = complete_text_fast(prompt, log_file=kwargs["log_file"])
         return completion
 
-EDIT_SCRIPT_MODEL = "gpt-4o-mini"
-EDIT_SCRIPT_MAX_TOKENS = 4000
+EDIT_SCRIPT_MODEL = os.getenv("EDIT_SCRIPT_MODEL", "qwen3:32b")
+EDIT_SCRIPT_MAX_TOKENS = int(os.getenv("EDIT_SCRIPT_MAX_TOKENS", "4000"))
 
 @check_file_read_only(["script_name"])
 def edit_script(script_name, edit_instruction, save_name, work_dir = ".", **kwargs):

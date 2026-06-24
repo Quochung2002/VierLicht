@@ -158,7 +158,7 @@ class Environment:
         if os.path.exists(work_dir):
             shutil.rmtree(work_dir)
 
-        benchmark_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "benchmarks", self.benchmark_folder_name)
+        benchmark_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "benchmarks_base", self.benchmark_folder_name)
 
         # prepare if there is a prepare.py and it has not been prepared
         # prepare_task(benchmark_dir, self.args.python)
@@ -184,7 +184,7 @@ class Environment:
         # init backup folder and remove all content if it exists
         if os.path.exists(os.path.join(work_dir, "backup")):
             shutil.rmtree(os.path.join(work_dir, "backup"))
-        os.mkdir(os.path.join(work_dir, "backup"))
+        os.makedirs(os.path.join(work_dir, "backup"), exist_ok=True)
 
         if self.args.resume:
             shutil.rmtree(work_dir)
@@ -192,7 +192,7 @@ class Environment:
             print("Restoring workspace ing from {}".format(resume_dir))
             shutil.copytree(resume_dir, work_dir, symlinks=True)
             if not os.path.exists(os.path.join(work_dir, "backup")):
-                os.mkdir(os.path.join(work_dir, "backup"))
+                os.makedirs(os.path.join(work_dir, "backup"), exist_ok=True)
 
 
     def _initialize_interactive_env(self):
