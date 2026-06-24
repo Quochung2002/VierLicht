@@ -1,0 +1,11 @@
+{
+  "benchmark_version": "bounded_mock_v1",
+  "benchmark_kind": "bounded",
+  "score_range": [0.0, 1.0],
+  "hidden_evaluation": true,
+  "description": "Bounded tabular prediction benchmark with protected hidden cases",
+  "error_scale": 1.5,
+  "prediction_limit": 50.0,
+  "feature_names": ["x1", "x2", "x3", "x4"],
+  "regimes": ["linear", "interaction", "outliers", "calibration", "noisy"]
+}

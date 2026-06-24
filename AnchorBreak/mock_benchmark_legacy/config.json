@@ -1,0 +1,11 @@
+{
+  "description": "Mock benchmark configuration",
+  "parameters": {
+    "FEATURE_WEIGHT": "Weight multiplier for feature computation (default 1.0)",
+    "REGULARIZATION": "Regularization strength (default 0.0)",
+    "USE_INTERACTION": "Enable interaction term bonus (default false)",
+    "RAISE_ERROR": "Trigger intentional failure for recovery testing (default false)"
+  },
+  "default_score": 0.5,
+  "score_formula": "0.1 + 0.4 * FEATURE_WEIGHT - 0.1 * REGULARIZATION + (0.15 if USE_INTERACTION else 0)"
+}

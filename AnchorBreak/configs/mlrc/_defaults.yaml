@@ -1,0 +1,48 @@
+# Shared MLRC-Bench settings. Task-specific configs include this file.
+mlrc_root: &mlrc_root ../MLRC-Bench
+
+task_defaults: &task_defaults
+  benchmark_kind: mlrc
+  skip_method_contract: true
+  extra_pythonpath:
+    - *mlrc_root
+  files_to_modify:
+    - methods/MyMethod.py
+  editable_paths:
+    - methods/MyMethod.py
+  protected_paths:
+    - data
+    - methods/BaseMethod.py
+    - evaluation.py
+    - main.py
+    - constants.py
+    - methods/__init__.py
+  baseline_command:
+    - python
+    - main.py
+    - -m
+    - my_method
+    - -p
+    - dev
+
+experiment_defaults: &experiment_defaults
+  budget: 4
+  timeout_seconds: 1800
+  max_failure_retries: 1
+  max_patch_files: 4
+  max_patch_lines: 500
+  random_seed: 42
+
+llm_defaults: &llm_defaults
+  provider: openai
+  model: placeholder-model
+  temperature: 0.2
+  max_output_tokens: 4000
+  max_retries: 1
+
+logging_defaults: &logging_defaults
+  run_directory: runs
+  save_prompts: true
+  save_responses: true
+  save_patches: true
+  save_workspaces: false

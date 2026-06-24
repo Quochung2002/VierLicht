@@ -1,0 +1,17 @@
+# Serve HuggingFace models with vLLM, then point AnchorBreak here.
+# Example (separate terminal on GPU node):
+#   vllm serve Qwen/Qwen-AgentWorld-35B-A3B \
+#     --port 8000 --tensor-parallel-size 1 --max-model-len 32768 \
+#     --reasoning-parser qwen3 --trust-remote-code
+#
+# Note: AgentWorld is trained for environment simulation, not ML code edits.
+# For AnchorBreak, prefer Ollama qwen3.5:35b or qwen2.5-coder:32b instead.
+llm:
+  provider: openai_compatible
+  model: Qwen/Qwen-AgentWorld-35B-A3B
+  base_url: http://localhost:8000/v1
+  api_key_env: OPENAI_API_KEY
+  temperature: 0.2
+  max_output_tokens: 8000
+  code_edit_max_output_tokens: 16000
+  max_retries: 2

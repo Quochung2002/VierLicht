@@ -1,0 +1,21 @@
+# Minimal conda env for MLRC product-recommendation (AnchorBreak).
+# The official environment.yml pulls torch + CUDA + ~190 pip packages and can take 30+ min.
+#
+# Create:
+#   conda env create -f scripts/product-recommendation-minimal.yml
+#   conda activate product-recommendation
+#   pip install aicrowd-cli   # only needed once for prepare.py
+#
+# Eval needs: pandas, numpy. MLAgentBench is on PYTHONPATH via AnchorBreak config.
+
+name: product-recommendation
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - pandas>=2.0
+  - numpy>=1.24
+  - pip
+  - pip:
+      - aicrowd-cli>=0.1.16

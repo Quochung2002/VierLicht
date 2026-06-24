@@ -1,0 +1,13 @@
+# Copy to frozen_model.yaml and set your model, or run:
+#   anchorbreak bakeoff --config configs/bakeoff_models.yaml
+#
+# run.sh merges this file's `llm` block into MLRC task configs at runtime.
+
+llm:
+  provider: gemini
+  model: gemini-3-flash-preview
+  api_key_env: GEMINI_API_KEY
+  temperature: 0.2
+  max_output_tokens: 8000
+  code_edit_max_output_tokens: 16000
+  max_retries: 3

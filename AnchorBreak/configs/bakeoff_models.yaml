@@ -1,0 +1,33 @@
+# Gemini-only model bake-off for hackathon MVP.
+# Requires GEMINI_API_KEY in the environment.
+# gemini-3.1-pro-preview is excluded (zero free-tier quota).
+
+base_config: configs/anchorbreak.yaml
+api_key_env: GEMINI_API_KEY
+
+llm_defaults:
+  provider: gemini
+  temperature: 0.2
+  max_output_tokens: 4000
+  max_retries: 1
+
+probe:
+  max_output_tokens: 1024
+  max_retries: 0
+
+models:
+  - label: gemini-3-flash-preview
+    model: gemini-3-flash-preview
+
+  - label: gemini-3.1-flash-lite
+    model: gemini-3.1-flash-lite
+
+  - label: gemini-2.5-flash
+    model: gemini-2.5-flash
+    optional: true
+
+  # Excluded from automatic bake-off: zero free-tier quota on Gemini API.
+  - label: gemini-3.1-pro-preview
+    model: gemini-3.1-pro-preview
+    optional: true
+    exclude_by_default: true

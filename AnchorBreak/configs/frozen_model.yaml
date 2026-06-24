@@ -1,0 +1,9 @@
+# Live model for MLRC runs. Regenerate via bakeoff or copy from frozen_model.example.yaml.
+llm:
+  provider: gemini
+  model: gemini-3-flash-preview
+  api_key_env: GEMINI_API_KEY
+  temperature: 0.2
+  max_output_tokens: 8000
+  code_edit_max_output_tokens: 16000
+  max_retries: 3

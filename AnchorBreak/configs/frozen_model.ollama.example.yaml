@@ -1,0 +1,10 @@
+# Copy to frozen_model.yaml for local Ollama runs.
+# Requires: ollama serve && ollama pull <model>
+llm:
+  provider: ollama
+  model: qwen2.5-coder:14b
+  base_url: http://localhost:11434/v1
+  temperature: 0.2
+  max_output_tokens: 8000
+  code_edit_max_output_tokens: 16000
+  max_retries: 2

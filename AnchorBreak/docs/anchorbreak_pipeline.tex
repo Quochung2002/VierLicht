@@ -1,0 +1,534 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{hyperref}
+
+\hypersetup{colorlinks=true, linkcolor=blue, urlcolor=blue, citecolor=blue}
+\title{Mathematical Principles of the AnchorBreak Research Pipeline}
+\author{AnchorBreak Documentation}
+\date{\today}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Clamp}[1]{\min\left(1,\max\left(0,#1\right)\right)}
+\newcommand{\ind}[1]{\mathbf{1}\{#1\}}
+\newcommand{\normfam}{\phi} % family normalization map
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document formalizes the AnchorBreak autonomous ML-research pipeline as implemented in
+\texttt{src/anchorbreak/}. We specify the objects (tasks, hypotheses, workspaces, experiments),
+the greedy \emph{baseline} controller, the diversity-aware \emph{AnchorBreak} controller with
+premature-convergence detection, the experiment execution and repair loop, and the reporting
+statistics used for reproducibility. All equations match the current codebase unless noted.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=============================================================================
+\section{Overview and notation}
+%=============================================================================
+
+AnchorBreak compares two agents on the same benchmark task~$\mathcal{T}$:
+\begin{itemize}[nosep]
+  \item \textbf{Baseline (greedy):} at each step, refine from the current best workspace only.
+  \item \textbf{AnchorBreak:} maintain a pool of diverse hypotheses, score candidates with a
+        diversity bonus, detect premature convergence, and inject \emph{counter-hypotheses}
+        from under-explored families.
+\end{itemize}
+
+Both agents share the same experiment executor (patch generation, safety checks, evaluation,
+optional repair). They differ in hypothesis generation and parent-workspace selection.
+
+\subsection{Core objects}
+
+\begin{table}[h]
+\centering
+\caption{Primary notation.}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Symbol & Meaning \\
+\midrule
+$\mathcal{T}$ & Task repository (benchmark checkout) \\
+$B$ & Experiment budget (\texttt{experiment.budget}) \\
+$\tau$ & Evaluation timeout in seconds \\
+$R$ & Max failure repairs per experiment (\texttt{max\_failure\_retries}) \\
+$d \in \{\textsc{max}, \textsc{min}\}$ & Metric direction \\
+$y(\omega)$ & Scalar metric from workspace state $\omega$ \\
+$\omega_0$ & Baseline workspace (unmodified starter code) \\
+$m_0 = y(\omega_0)$ & Starter baseline metric \\
+$\mathcal{H}$ & Set of candidate hypotheses \\
+$\normfam(f)$ & Canonical family label (normalization map) \\
+$\mathcal{F}$ & Set of hypothesis families \\
+$\mathcal{E}=\{e_1,\ldots,e_n\}$ & Ordered experiment records \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Each \textbf{hypothesis} $h\in\mathcal{H}$ is a tuple
+\[
+  h = (\text{id},\, \text{title},\, f,\, \text{rationale},\, \hat{g},\, u,\, c,\, \rho,\, \chi)
+\]
+where $f$ is the family label (stored normalized), $\hat{g}\in[0,1]$ is \texttt{estimated\_gain},
+$u$ is \texttt{uncertainty\_value}, $c$ is \texttt{estimated\_cost}, $\rho$ is
+\texttt{implementation\_risk}, and $\chi\in\{0,1\}$ is \texttt{is\_counter\_hypothesis}.
+
+Each \textbf{experiment} $e$ produces status $\sigma\in\{\textsc{completed},\textsc{failed},\ldots\}$,
+metric $m_e\in\R\cup\{\varnothing\}$, family $f_e$, and decision $\delta\in\{\textsc{retain},\textsc{reject}\}$.
+
+%=============================================================================
+\section{Task inspection and metric extraction}
+%=============================================================================
+
+\subsection{Task summary}
+
+The inspector builds a structured summary $\Sigma$ from repository~$\mathcal{T}$:
+file lists, editable/protected path allowlists, baseline command, and metric metadata.
+This summary is passed to the LLM for hypothesis and patch generation.
+
+\subsection{Metric functional}
+
+Given evaluation output $(\text{stdout}, \text{stderr})$ and workspace~$\omega$, the metric parser
+defines $y(\omega)$ according to configuration:
+
+\paragraph{Regex on stdout/stderr.}
+If source is \texttt{stdout} or \texttt{stderr} with pattern~$r$,
+\[
+  y(\omega) = \text{parse\_float}\big(\text{first\_match}(r,\,\text{stream})\big),
+\]
+rejecting NaN and $\pm\infty$.
+
+\paragraph{JSON file.}
+If source is \texttt{json} with file~$p$, key~$k$, optional list key~$\ell$,
+\[
+  y(\omega) = \text{parse\_float}\!\left(
+    \text{JSON}(\omega,p)\big[\ell\big][-1][k]
+  \right).
+\]
+
+\paragraph{Improvement.}
+For candidate metric $m$ and baseline $m_0$,
+\begin{align}
+  \Delta_{\text{abs}}(m; m_0, d) &=
+    \begin{cases}
+      m - m_0 & d = \textsc{max},\\
+      m_0 - m & d = \textsc{min},
+    \end{cases}\\
+  \Delta_{\text{rel}}(m; m_0, d) &=
+    \begin{cases}
+      \Delta_{\text{abs}} / |m_0| & m_0 \neq 0,\\
+      \varnothing & m_0 = 0.
+    \end{cases}
+\end{align}
+
+\paragraph{Strict improvement predicate.}
+\begin{equation}
+  \text{better}(m_a, m_b; d) =
+  \begin{cases}
+    m_a > m_b & d = \textsc{max},\\
+    m_a < m_b & d = \textsc{min}.
+  \end{cases}
+\end{equation}
+
+%=============================================================================
+\section{Workspace isolation}
+%=============================================================================
+
+Let $\textsc{Copy}(\omega_{\text{parent}})$ create an isolated filesystem snapshot.
+The baseline workspace is $\omega_0 = \textsc{Copy}(\mathcal{T})$.
+
+For experiment~$e$ with parent $p(e)\in\{\textsc{baseline}\}\cup\{e_1',\ldots\}$,
+\[
+  \omega_e^{(0)} = \textsc{Copy}(\omega_{p(e)}).
+\]
+After patch application, the evaluated state is $\omega_e$.
+
+\textbf{Baseline agent} always uses $p(e) = e^\star$, the current best experiment.
+
+\textbf{AnchorBreak agent} uses parent selection (Section~\ref{sec:parent}).
+
+Content integrity is tracked via SHA-256 hashes over configured path sets.
+
+%=============================================================================
+\section{Hypothesis generation}
+%=============================================================================
+
+\subsection{Initial pool (AnchorBreak only)}
+
+At run start, the LLM generates $N_0 = \texttt{initial\_hypothesis\_count}$ hypotheses
+conditioned on $(\Sigma, \omega_0)$, constrained to be family-diverse.
+
+\subsection{Greedy refill (both agents)}
+
+When the AnchorBreak pool is empty, or at each baseline step, a single hypothesis is generated
+conditioned on $(\Sigma, \omega_{e^\star}, \mathcal{E}_{\text{recent}})$.
+
+\subsection{Counter-hypothesis (AnchorBreak only)}
+
+When premature-convergence triggers fire (Section~\ref{sec:anchor}), a counter-hypothesis
+$h^+$ is generated with $\chi_{h^+}=1$ from a family $\normfam(f_{h^+}) \neq f_{\text{dom}}$,
+and inserted at the front of the candidate pool.
+
+%=============================================================================
+\section{Hypothesis selection (AnchorBreak)}
+\label{sec:selection}
+%=============================================================================
+
+Let $n_c = |\{e : \sigma_e = \textsc{completed}\}|$ and let $N_f$ be the count of completed
+experiments in family~$f$ (using normalized labels).
+
+\paragraph{Diversity bonus.}
+\begin{equation}
+  b(f; n_c, N) =
+  \begin{cases}
+    1 & n_c = 0 \lor N_f = 0,\\[4pt]
+    \max\!\left(0,\; 1 - \dfrac{N_f}{n_c}\right) & \text{otherwise}.
+  \end{cases}
+\end{equation}
+
+\paragraph{Selection score.}
+For hypothesis~$h$ with family $f_h$,
+\begin{equation}
+  S(h) = \Clamp\Big(
+    0.35\,\hat{g}_h
+    + 0.25\, u_h
+    + 0.25\, b(f_h)
+    - 0.10\, c_h
+    - 0.05\, \rho_h
+  \Big),
+\end{equation}
+where $\Clamp(x) = \min(1,\max(0,x))$.
+
+The next hypothesis is $h^\star = \arg\max_{h\in\mathcal{H}_{\text{cand}}} S(h)$ (ties broken by sort order).
+
+%=============================================================================
+\section{Family diversity metrics}
+\label{sec:diversity}
+%=============================================================================
+
+Let $\mathcal{E}_\text{elig}$ be completed experiments with families (or all attempts if
+\texttt{completed\_only=False}). Write $n = |\mathcal{E}_\text{elig}|$ and
+$p_f = N_f / n$ where $N_f$ counts experiments with $\normfam(f_e)=f$.
+
+\paragraph{First-family fraction.}
+With $f_1 = \normfam(f_{e_1})$ the first eligible experiment's family,
+\[
+  \pi_{\text{first}} = \frac{1}{n}\sum_{e\in\mathcal{E}_\text{elig}} \ind{\normfam(f_e)=f_1}.
+\]
+
+\paragraph{Dominant-family fraction.}
+\[
+  \pi_{\text{dom}} = \frac{\max_f N_f}{n}.
+\]
+
+\paragraph{Shannon entropy (natural log).}
+\[
+  H = -\sum_{f:\,N_f>0} p_f \ln p_f.
+\]
+
+\paragraph{Normalized entropy.}
+With $k = |\{f : N_f > 0\}|$ distinct families,
+\[
+  \bar{H} =
+  \begin{cases}
+    0 & k \le 1,\\[4pt]
+    \Clamp\!\left(\dfrac{H}{\ln k}\right) & k > 1.
+  \end{cases}
+\]
+
+\paragraph{Family normalization $\normfam$.}
+Labels are lowercased, whitespace/hyphens mapped to underscores, and known synonyms collapsed
+(e.g.\ \texttt{hyperparameter\_tuning} $\to$ \texttt{optimization}). This ensures consistent counting.
+
+%=============================================================================
+\section{Premature convergence and anchor detection}
+\label{sec:anchor}
+%=============================================================================
+
+\paragraph{Premature-convergence score.}
+\begin{equation}
+  A = \Clamp\big(
+    0.50\,\pi_{\text{first}}
+    + 0.30\,\pi_{\text{dom}}
+    + 0.20\,(1 - \bar{H})
+  \big).
+  \label{eq:anchor-score}
+\end{equation}
+High~$A$ indicates exploration collapse toward a single research direction.
+
+\paragraph{Same-family streak.}
+Let eligible experiments be ordered by execution. With last family $\tilde{f}$,
+\[
+  s = \max\{k : \normfam(f_{e_{n-k}}) = \tilde{f}\ \text{for consecutive tail}\}.
+\]
+
+\paragraph{Experiments since improvement.}
+Among completed experiments with valid metrics, ordered chronologically,
+let $i^\star = \arg\max_i m_{e_i}$ under direction~$d$. Then
+\[
+  \Delta_{\text{stag}} = n_c - 1 - i^\star.
+\]
+
+\paragraph{Counter-hypothesis trigger.}
+Let $\theta_A$, $s_0$, $\Delta_0$ be configuration thresholds
+(\texttt{anchor\_threshold}, \texttt{same\_family\_trigger\_count},
+\texttt{stagnation\_trigger\_count}).
+Define trigger conditions when $n_c \ge 2$:
+\begin{align}
+  T_A &: A \ge \theta_A,\\
+  T_s &: s \ge s_0,\\
+  T_\Delta &: \Delta_{\text{stag}} \ge \Delta_0.
+\end{align}
+Counter-hypothesis is \emph{required} if $(T_A \lor T_s \lor T_\Delta)$ and guard conditions hold:
+\begin{itemize}[nosep]
+  \item counter count $< \texttt{max\_counter\_hypotheses}$,
+  \item not (remaining budget $=1$ and $\Delta_{\text{stag}} < \Delta_0$).
+\end{itemize}
+
+%=============================================================================
+\section{Parent workspace selection (AnchorBreak)}
+\label{sec:parent}
+%=============================================================================
+
+For experiment~$e$ with hypothesis~$h$, family~$f_h$, and counter flag~$\chi_h$,
+let $\mathcal{F}_{\text{tested}}$ be families among completed experiments:
+\[
+  p(e) =
+  \begin{cases}
+    \textsc{baseline} & \chi_h = 1 \text{ (counter)} \lor f_h \notin \mathcal{F}_{\text{tested}},\\
+    e^\star & \text{otherwise}.
+  \end{cases}
+\]
+Counter-hypotheses and first visits to a family branch from $\omega_0$; otherwise refinement
+continues from $\omega_{e^\star}$.
+
+%=============================================================================
+\section{Experiment execution pipeline}
+%=============================================================================
+
+For experiment~$e$ with hypothesis~$h$, the executor runs the following state machine.
+
+\subsection{Code edit generation}
+
+The LLM produces structured output $\Delta = (\text{explanation},\, \text{patch},\, \mathcal{P})$
+where $\mathcal{P}$ is the declared set of modified paths.
+
+\subsection{Safety validation}
+
+Patch~$\Delta$ is accepted only if all paths in $\mathcal{P}\cup\text{paths}(\text{patch})$
+satisfy:
+\begin{itemize}[nosep]
+  \item each path lies within editable allowlist $\mathcal{E}_{\text{edit}}$,
+  \item no path matches protected set $\mathcal{P}_{\text{prot}}$,
+  \item $|\mathcal{P}| \le M_{\text{files}}$ and line count $\le M_{\text{lines}}$,
+  \item no null bytes; patch non-empty.
+\end{itemize}
+Failure yields status \textsc{rejected\_by\_safety}.
+
+\subsection{Patch application and syntax check}
+
+Unified diff application transforms $\omega_e^{(0)} \to \omega_e'$.
+Python files are validated via \texttt{compileall}.
+Syntax failure yields error type \texttt{syntax\_error}.
+
+\subsection{Contract validation (bounded mock only)}
+
+For \texttt{benchmark\_kind = bounded\_mock}, before full evaluation the
+\texttt{predict(features)} contract is checked on sample inputs:
+signature, finite float return, no forbidden file references.
+MLRC tasks skip this stage (\texttt{skip\_method\_contract = true}).
+
+\subsection{Evaluation}
+
+Run command $\mathbf{c}$ (e.g.\ \texttt{python main.py -m my\_method -p dev}) on $\omega_e'$
+with timeout~$\tau$, producing $(\text{rc},\, \text{stdout},\, \text{stderr})$ and
+\[
+  m_e = y(\omega_e') \quad\text{if parse succeeds}.
+\]
+
+\subsection{Retain / reject decision}
+
+Let $m^\star$ be the best metric so far. Upon successful completion,
+\[
+  \delta_e =
+  \begin{cases}
+    \textsc{retain} & \text{better}(m_e, m^\star; d),\\
+    \textsc{reject} & \text{otherwise}.
+  \end{cases}
+\]
+Only \textsc{retain} experiments update $e^\star$ and are kept on disk.
+
+%=============================================================================
+\section{Failure classification and repair loop}
+%=============================================================================
+
+\subsection{Failure taxonomy}
+
+Failures are classified by priority:
+\[
+  \text{classify}(\text{rc}, \text{timed\_out}, \text{stdout}, \text{stderr}) \to
+  \{\texttt{protected\_file\_violation}, \texttt{syntax\_error}, \texttt{timeout},
+   \texttt{runtime\_error}, \texttt{invalid\_metric}, \ldots\}.
+\]
+Set $\mathcal{F}_{\text{norepair}}$ contains safety violations; all other types may trigger repair
+if $R > 0$.
+
+\subsection{Repair loop}
+
+Let $r = 0$ be the repair counter. While apply/syntax fails or evaluation fails with repairable
+error, and $r < R$:
+\begin{enumerate}[nosep]
+  \item $r \leftarrow r + 1$,
+  \item reset workspace: $\omega \leftarrow \textsc{Copy}(\omega_{p(e)})$,
+  \item LLM generates repair patch $\Delta^{(r)}$ conditioned on
+        $(h,\, e,\, \text{error},\, \text{source code})$,
+  \item validate safety, apply, re-evaluate.
+\end{enumerate}
+
+Repair attempts are logged as separate records linked via
+\texttt{repair\_of\_experiment\_id}.
+
+\subsection{Recovery rate (reporting)}
+
+Let $\mathcal{F}_{\text{fail}}$ be repairable failed policy attempts and
+$\mathcal{R}_{\text{ok}}$ the set of failed IDs with a subsequent completed repair yielding a metric.
+\[
+  \text{recovery\_rate} =
+  \begin{cases}
+    \varnothing & \text{no repair records},\\
+    \dfrac{|\mathcal{F}_{\text{fail}} \cap \mathcal{R}_{\text{ok}}|}{|\mathcal{F}_{\text{fail}}|}
+      & \text{otherwise}.
+  \end{cases}
+\]
+
+%=============================================================================
+\section{Run-level summary statistics}
+%=============================================================================
+
+After $B$ policy attempts, reporting computes:
+
+\begin{align}
+  m_0 &= \text{baseline metric},\\
+  m^\star &= \max/\min_{e \in \text{valid completed}} m_e \quad\text{(per direction $d$)},\\
+  \Delta_{\text{abs}}^\star &= \Delta_{\text{abs}}(m^\star; m_0, d),\\
+  \Delta_{\text{rel}}^\star &= \Delta_{\text{rel}}(m^\star; m_0, d),\\
+  \eta &= \Delta_{\text{abs}}^\star / |\{e: \text{valid completed}\}|.
+\end{align}
+
+AnchorBreak runs additionally report $(A,\,\pi_{\text{first}},\,\pi_{\text{dom}},\,\bar{H})$
+computed over all policy attempts (\texttt{completed\_only=False} in final summary).
+
+%=============================================================================
+\section{Algorithm: AnchorBreak main loop}
+
+\noindent\textbf{AnchorBreak} (\texttt{AnchorBreakController.run}):
+\begin{enumerate}[leftmargin=*, nosep]
+  \item Prepare task; $\omega_0 \gets \textsc{Copy}(\mathcal{T})$; $m_0 \gets y(\omega_0)$.
+  \item $\mathcal{H}_{\text{cand}} \gets \textsc{GenerateDiverse}(N_0)$.
+  \item For $i = 1,\ldots,B$:
+  \begin{enumerate}[label=\arabic{enumi}.\arabic*, nosep]
+    \item Compute anchor metrics $(A,s,\Delta_{\text{stag}})$ from $\mathcal{E}$.
+    \item If counter required: generate $h^+$, prepend to $\mathcal{H}_{\text{cand}}$.
+    \item If pool empty: refill greedy hypothesis from $\omega_{e^\star}$.
+    \item $h \gets \arg\max S(h)$; remove from pool.
+    \item $p \gets \textsc{ChooseParent}(h)$; $\omega \gets \textsc{Copy}(\omega_p)$.
+    \item Execute experiment (patch, safety, eval, repair loop).
+    \item If completed and \textsc{retain}: update $e^\star$ when $\text{better}(m_e,m^\star;d)$.
+  \end{enumerate}
+  \item Return \texttt{generate\_report(run)}.
+\end{enumerate}
+
+\medskip
+\noindent\textbf{Greedy baseline} (\texttt{BaselineController.run}): same initialization; each step
+generates one greedy hypothesis from $\omega_{e^\star}$, always parents from $e^\star$, no diversity
+scoring or counter-hypotheses.
+
+%=============================================================================
+\section{Configuration parameters}
+%=============================================================================
+
+\begin{table}[h]
+\centering
+\caption{Key hyperparameters (defaults from \texttt{configs/mlrc/product-recommendation.yaml}).}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Parameter & Symbol & Default \\
+\midrule
+\texttt{experiment.budget} & $B$ & 4 \\
+\texttt{experiment.timeout\_seconds} & $\tau$ & 1800 \\
+\texttt{max\_failure\_retries} & $R$ & 2 \\
+\texttt{initial\_hypothesis\_count} & $N_0$ & 4 \\
+\texttt{anchor\_threshold} & $\theta_A$ & 0.65 \\
+\texttt{same\_family\_trigger\_count} & $s_0$ & 3 \\
+\texttt{stagnation\_trigger\_count} & $\Delta_0$ & 2 \\
+\texttt{max\_counter\_hypotheses} & --- & 2 \\
+Selection weights & $(0.35,0.25,0.25,0.10,0.05)$ & fixed \\
+Anchor score weights & $(0.50,0.30,0.20)$ & Eq.~\eqref{eq:anchor-score} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=============================================================================
+\section{MLRC-Bench vs.\ bounded mock}
+%=============================================================================
+
+\begin{table}[h]
+\centering
+\caption{Task-mode differences.}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Aspect & Bounded mock & MLRC-Bench \\
+\midrule
+Contract check & \texttt{predict()} on samples & skipped \\
+Editable target & \texttt{method.py} & \texttt{methods/MyMethod.py} (typical) \\
+Metric source & stdout regex & stdout or \texttt{idea\_evals.json} \\
+Mock LLM & allowed & rejected \\
+Code-edit tokens & default & elevated (12k--16k) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=============================================================================
+\section{Reproducibility checklist}
+%=============================================================================
+
+A reproducible run is fully determined by:
+\begin{enumerate}
+  \item Task config YAML (\texttt{configs/mlrc/<task>.yaml}),
+  \item Frozen LLM config (\texttt{configs/frozen\_model.yaml}),
+  \item Random seed (\texttt{experiment.random\_seed}),
+  \item Benchmark repository hash (recorded in \texttt{run\_metadata.json}),
+  \item LLM stochasticity (temperature, provider, model id).
+\end{enumerate}
+
+Artifacts written per run (under \texttt{runs/<run\_id>/}): \texttt{config.resolved.yaml},
+\texttt{task\_summary.json}, \texttt{hypotheses.jsonl}, \texttt{experiments.jsonl},
+\texttt{anchor\_metrics.jsonl} (AnchorBreak), \texttt{summary.json}, \texttt{summary.md}.
+
+%=============================================================================
+\section{Source code map}
+%=============================================================================
+
+\begin{tabular}{@{}ll@{}}
+\toprule
+Module & Role \\
+\midrule
+\texttt{controller.py} & Baseline and AnchorBreak main loops \\
+\texttt{experiment\_selector.py} & $S(h)$, $b(f)$, parent selection \\
+\texttt{diversity.py} & $\pi_{\text{first}}$, $\pi_{\text{dom}}$, $H$, $\bar{H}$ \\
+\texttt{anchor\_detector.py} & $A$, triggers, counter requirement \\
+\texttt{metrics.py} & $\Delta_{\text{abs}}$, $\Delta_{\text{rel}}$, \textsc{better} \\
+\texttt{failure\_recovery.py} & Classification and repair \\
+\texttt{metric\_parser.py} & $y(\omega)$ extraction \\
+\texttt{safety.py} & Patch allowlist validation \\
+\texttt{reporting.py} & Run summary and recovery rate \\
+\texttt{task\_runtime.py} & MLRC-specific runtime helpers \\
+\bottomrule
+\end{tabular}
+
+\end{document}

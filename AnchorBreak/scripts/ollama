@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Wrapper so you can run: ./scripts/ollama serve
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck disable=SC1091
+source "${ROOT}/scripts/ollama_env.sh"
+exec ollama "$@"

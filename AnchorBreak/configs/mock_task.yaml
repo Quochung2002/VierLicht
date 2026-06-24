@@ -1,0 +1,56 @@
+project_name: anchorbreak
+condition: anchorbreak
+
+task:
+  name: mock_task
+  repository_path: ./mock_benchmark
+  editable_paths:
+    - method.py
+  protected_paths:
+    - evaluate.py
+    - data.py
+    - hidden_cases.json
+    - config.json
+  inspector_exclude:
+    - hidden_cases.json
+    - _generate_hidden_cases.py
+  baseline_command:
+    - python
+    - evaluate.py
+
+experiment:
+  budget: 8
+  timeout_seconds: 900
+  max_failure_retries: 1
+  max_patch_files: 4
+  max_patch_lines: 500
+  random_seed: 42
+
+agent:
+  initial_hypothesis_count: 4
+  anchor_threshold: 0.65
+  max_same_family_fraction: 0.50
+  same_family_trigger_count: 3
+  stagnation_trigger_count: 2
+
+metric:
+  name: score
+  direction: maximize
+  source: stdout
+  regex: "score[:=]\\s*([0-9.]+)"
+  output_file: null
+  json_key: null
+
+llm:
+  provider: openai
+  model: placeholder-model
+  temperature: 0.2
+  max_output_tokens: 4000
+  max_retries: 1
+
+logging:
+  run_directory: runs
+  save_prompts: true
+  save_responses: true
+  save_patches: true
+  save_workspaces: false
