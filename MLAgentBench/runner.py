@@ -16,7 +16,7 @@ except:
     pass
     # print("Failed to import AutoGPTAgent; Make sure you have installed the autogpt dependencies if you want to use it.")
 try:
-    from agent_council_2 import CouncilAgent
+    from agent_council_3 import CouncilAgent
 except Exception:
     pass
     # CouncilAgent requires openai + a running Ollama server (see scripts/start_council.sh).

@@ -70,7 +70,7 @@ from openai import OpenAI
 
 from MLAgentBench.agents.agent import Agent
 from MLAgentBench.schema import Action
-from utils.task_assignment import optimize_assignment
+from task_assignment import optimize_assignment
 
 # AnchorBreak — required.
 from anchorbreak.anchor_detector import compute_anchor_metrics
@@ -341,7 +341,7 @@ def decompose_problem(planner_model):
                                     "skill-tagged subtasks."},
                         {"role": "user", "content": prompt},
                     ],
-                    temperature=0.5, max_tokens=2048,
+                    temperature=0.5, max_tokens=512,
                 )
                 jobs = _parse_jobs_json(resp.choices[0].message.content)
             except Exception as e:
@@ -403,8 +403,12 @@ def council_design_session(problem, lead_model, engineer_model,
     task_prompt = (
         "Collaborate to design ONE concrete, implementable method that beats the "
         "baseline for the ML research problem below, and produce the COMPLETE "
-        "contents of methods/MyMethod.py (conforming to the BaseMethod interface). "
-        "The Engineer must give the full file in a single ```python block."
+        "contents of methods/MyMethod.py.\n\n"
+        "STRICT REQUIREMENTS — the file will fail to import if any of these are wrong:\n"
+        "1. Import MUST be: `from methods.BaseMethod import BaseMethod`\n"
+        "2. Class MUST be named exactly `MyMethod`: `class MyMethod(BaseMethod):`\n"
+        "3. MUST implement: `def run(self, net, retain_loader, forget_loader, val_loader)`\n"
+        "4. Engineer gives the COMPLETE file in a single ```python block."
         f"{anchor_block}"
         "\n\nRESEARCH PROBLEM:\n" + problem
     )
@@ -461,6 +465,10 @@ def counter_design_session(problem, lead_model, engineer_model,
         "The team is stuck. You MUST propose a fundamentally different approach "
         "from a DIFFERENT family than any previously tried.\n\n"
         f"{anchor_text}\n\n"
+        "STRICT REQUIREMENTS — the file will fail to import if any of these are wrong:\n"
+        "1. Import MUST be: `from methods.BaseMethod import BaseMethod`\n"
+        "2. Class MUST be named exactly `MyMethod`: `class MyMethod(BaseMethod):`\n"
+        "3. MUST implement: `def run(self, net, retain_loader, forget_loader, val_loader)`\n\n"
         "Produce the COMPLETE contents of methods/MyMethod.py in a single "
         "```python block.\n\nRESEARCH PROBLEM:\n" + problem
     )
@@ -534,6 +542,10 @@ def refine_once(refiner_model, problem, current_code, dev_score,
         f"{anchor_text}\n\n"
         f"Current methods/MyMethod.py:\n```python\n{current_code}\n```\n\n"
         f"{context}\n\n"
+        "STRICT REQUIREMENTS — do not change these or the file will fail to import:\n"
+        "1. Import MUST be: `from methods.BaseMethod import BaseMethod`\n"
+        "2. Class MUST be named exactly `MyMethod`: `class MyMethod(BaseMethod):`\n"
+        "3. MUST implement: `def run(self, net, retain_loader, forget_loader, val_loader)`\n\n"
         "REQUIRED FORMAT — start your response with these two lines:\n"
         "HYPOTHESIS: <one-sentence description of what you are changing and why>\n"
         "FAMILY: <single-word category: optimization, architecture, "
@@ -672,7 +684,7 @@ class CouncilAgent(Agent):
     def _make_experiment_result(exp_id, family, metric_value, best_metric):
         return ExperimentResult(
             experiment_id=exp_id,
-            condition="council_agent",
+            condition="anchorbreak",
             hypothesis_id=f"hyp_{exp_id}",
             family=family,
             status="completed",
