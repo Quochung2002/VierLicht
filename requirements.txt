@@ -35,3 +35,5 @@ cchardet
 pytest
 dacite
 boto3
+nbformat
+papermill

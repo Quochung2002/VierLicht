@@ -1,0 +1,53 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: wheeler-vierlicht-
+  labels:
+    eidf/user: cwheeler-eidf220
+    kueue.x-k8s.io/queue-name: eidf220ns-user-queue
+    kueue.x-k8s.io/priority-class: batch-workload-priority
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 60000
+  template:
+    metadata:
+      labels:
+        eidf/user: cwheeler-eidf220
+    spec:
+      nodeSelector:
+        nvidia.com/gpu.product: "NVIDIA-A100-SXM4-40GB"
+      volumes:
+      - name: cwheeler-data
+        persistentVolumeClaim:
+          claimName: cwheeler-data
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Gi
+      containers:
+      - name: vierlicht
+        image: camwheeler135/vierlicht:0.0.1
+        imagePullPolicy: Always
+        command: ["sleep", "infinity"]
+        env:
+        - name: OLLAMA_BASE_URL
+          value: "http://localhost:11434/v1"
+        - name: LOG_DIR
+          value: /data/mlss/logs
+        - name: WORK_DIR
+          value: /data/mlss/workspace
+        resources:
+          requests:
+            nvidia.com/gpu: 4
+            cpu: 24
+            memory: 200Gi
+          limits:
+            nvidia.com/gpu: 4
+            cpu: 24
+            memory: 200Gi
+        volumeMounts:
+        - name: cwheeler-data
+          mountPath: /data
+        - name: dshm
+          mountPath: /dev/shm
+      restartPolicy: Never

@@ -40,18 +40,26 @@ MODELS=(
 # --------------------------------------------------------------------------- #
 if ! curl -sf "http://localhost:11434" > /dev/null 2>&1; then
     echo "[start_council] Starting Ollama on GPUs ${COUNCIL_GPUS} ..."
-    CUDA_VISIBLE_DEVICES="${COUNCIL_GPUS}" OLLAMA_HOST="${OLLAMA_HOST}" \
+    mkdir -p /data/.ollama
+    HOME=/data CUDA_VISIBLE_DEVICES="${COUNCIL_GPUS}" OLLAMA_HOST="${OLLAMA_HOST}" \
         ollama serve > /tmp/ollama.log 2>&1 &
     OLLAMA_PID=$!
     echo "[start_council] Ollama PID=${OLLAMA_PID}, waiting for server ..."
-    # Wait up to 30s for Ollama to be ready
-    for i in $(seq 1 30); do
+    # Wait up to 60s for Ollama to be ready
+    OLLAMA_READY=0
+    for i in $(seq 1 60); do
         if curl -sf "http://localhost:11434" > /dev/null 2>&1; then
             echo "[start_council] Ollama ready."
+            OLLAMA_READY=1
             break
         fi
         sleep 1
     done
+    if [ "${OLLAMA_READY}" -eq 0 ]; then
+        echo "[start_council] ERROR: Ollama did not start after 60s. Check /tmp/ollama.log:"
+        tail -20 /tmp/ollama.log
+        exit 1
+    fi
 else
     echo "[start_council] Ollama already running, skipping start."
     OLLAMA_PID=""
@@ -73,6 +81,7 @@ cd "${REPO_ROOT}"
 
 CUDA_VISIBLE_DEVICES="${TRAIN_GPU}" \
 OLLAMA_BASE_URL="${OLLAMA_BASE_URL}" \
+PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}" \
     python -m MLAgentBench.runner \
         --task machine_unlearning \
         --agent-type CouncilAgent \
