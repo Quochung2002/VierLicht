@@ -173,6 +173,45 @@ try:
 except Exception as e:
     pass
 
+# --------------------------------------------------------------------------- #
+# Ollama backend — OpenAI-compatible, no auth required                        #
+# --------------------------------------------------------------------------- #
+_OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+_OLLAMA_API_KEY  = os.getenv("OLLAMA_API_KEY",  "ollama")
+
+
+def complete_text_ollama(
+    prompt,
+    stop_sequences=None,
+    model="qwen3:32b",
+    max_tokens_to_sample=4000,
+    temperature=0.5,
+    log_file=None,
+    **kwargs,
+):
+    """Call the local Ollama server (OpenAI-compatible endpoint, no auth)."""
+    import openai
+
+    client = openai.OpenAI(base_url=_OLLAMA_BASE_URL, api_key=_OLLAMA_API_KEY)
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=temperature,
+        max_tokens=max_tokens_to_sample,
+        stop=stop_sequences or None,
+    )
+    completion = response.choices[0].message.content
+    num_prompt_tokens = response.usage.prompt_tokens
+    num_sample_tokens = response.usage.completion_tokens
+
+    if log_file is not None:
+        log_to_file(
+            log_file, prompt, completion, model,
+            max_tokens_to_sample, num_prompt_tokens, num_sample_tokens,
+        )
+    return completion
+
+
 def log_to_file(log_file, prompt, completion, model, max_tokens_to_sample, num_prompt_tokens, num_sample_tokens, thought=None):
     """ Log the prompt and completion to a file."""
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
@@ -196,7 +235,11 @@ def log_to_file(log_file, prompt, completion, model, max_tokens_to_sample, num_p
         with open(cost_file, 'r') as reader:
             content = json.load(reader)
 
-    curr_cost = num_prompt_tokens * MODEL2PRICE[model]["input"] + num_sample_tokens * MODEL2PRICE[model]["output"] 
+    pricing = MODEL2PRICE.get(model)
+    curr_cost = 0.0
+    if pricing:
+        curr_cost = (num_prompt_tokens * pricing["input"]
+                     + num_sample_tokens * pricing["output"])
     with open(cost_file, 'w') as writer:
         updated_content = {
                 "total_cost" : content.get("total_cost", 0) + curr_cost,
@@ -472,7 +515,10 @@ def complete_text(prompt, log_file, model, **kwargs):
     while retry < MAX_RETRIES:
         retry += 1
         try:
-            if model.startswith("claude"):
+            if ":" in model:
+                # Ollama model name format: name:tag  (e.g. "qwen2.5:72b")
+                completion = complete_text_ollama(prompt, stop_sequences=["Observation:"], log_file=log_file, model=model, **kwargs)
+            elif model.startswith("claude"):
                 # use anthropic API
                 completion = complete_text_claude(prompt, stop_sequences=[anthropic.HUMAN_PROMPT, "Observation:"], log_file=log_file, model=model, **kwargs)
             elif model.startswith("llama"):
@@ -499,7 +545,7 @@ def complete_text(prompt, log_file, model, **kwargs):
 
 # specify fast models for summarization etc
 def complete_text_fast(prompt, **kwargs):
-    FAST_MODEL = os.getenv("FAST_MODEL", "gpt-4o-mini")
+    FAST_MODEL = os.getenv("FAST_MODEL", "ministral-3:14b")
     return complete_text(prompt = prompt, model = FAST_MODEL, temperature =0.01, **kwargs)
 
 if __name__ == "__main__":
