@@ -213,7 +213,7 @@ def execute_script(script_name_and_args, work_dir = ".", **kwargs):
         device = kwargs["device"]
         python = kwargs["python"]
 
-        cmd = f"PYTHONPATH=`pwd` CUDA_VISIBLE_DEVICES={device} {python} -u {script_path}"
+        cmd = f"PYTHONPATH=`pwd`:{os.environ.get('PYTHONPATH', '')} CUDA_VISIBLE_DEVICES={device} {python} -u {script_path}"
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, shell=True, cwd=work_dir)
 
         stdout_lines = []
